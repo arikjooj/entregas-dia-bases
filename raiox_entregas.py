@@ -20,7 +20,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-VERSAO = "1.1"
+VERSAO = "1.2"
 TITULO = "Raio-X das Entregas"
 DOWNLOADS = Path.home() / "Downloads"
 
@@ -162,14 +162,15 @@ def reais(v) -> str:
 
 
 def calcular_custo(arv, valor, novo):
-    """Por destinatário: atual = valor × remessas | novo = valor + dias × novo − novo  (o 1º dia não conta duas vezes).
+    """Por destinatário, dia a dia: a 1ª remessa do dia paga o valor cheio, as outras do MESMO dia pagam o valor novo.
+    Somando os dias: novo = dias × valor + (remessas − dias) × valor novo.   atual = remessas × valor.
     Devolve (linhas_destinatario, linhas_entregador, total)."""
     des, ent = [], []
     for e, ds in arv.items():
         te = {"Responsável pela entrega": e, "Destinatários": 0, "Remessas": 0, "Custo atual": 0.0, "Custo novo": 0.0}
         for d, ls in ds.items():
             rem, dias = len(ls), len({x["dia"] for x in ls})
-            atual, nv = valor * rem, valor + dias * novo - novo
+            atual, nv = valor * rem, dias * valor + (rem - dias) * novo
             des.append({"Responsável pela entrega": e, "Destinatário": d, "Remessas": rem, "Dias": dias,
                         "Custo atual": atual, "Custo novo": nv, "Economia": atual - nv})
             te["Destinatários"] += 1; te["Remessas"] += rem; te["Custo atual"] += atual; te["Custo novo"] += nv
@@ -204,7 +205,8 @@ def exportar_calculadora(arv, valor, novo, destino: Path, dia_txt: str):
     r["A4"] = "Valor novo por remessa no mesmo endereço (R$)"; r["B4"] = novo
     for c in ("B3", "B4"):
         r[c].number_format = moeda; r[c].fill = PatternFill("solid", fgColor="FFF4CC"); r[c].font = neg
-    r["A5"] = "Regra: custo atual = valor × remessas  |  custo novo = valor + dias × valor novo − valor novo (por destinatário)"
+    r["A5"] = ("Regra: custo atual = remessas × valor  |  custo novo = dias × valor + (remessas − dias) × valor novo "
+               "(por destinatário: a 1ª remessa de cada dia paga cheio, as outras do mesmo dia pagam o valor novo)")
     r["A5"].font = Font(italic=True, color="666666")
     nd = len(des) + 1
     linhas = [("Entregadores", len(ent), None), ("Destinatários", f"=COUNTA('Por destinatário'!B2:B{nd})", None),
@@ -222,7 +224,7 @@ def exportar_calculadora(arv, valor, novo, destino: Path, dia_txt: str):
     d.append(["Responsável pela entrega", "Destinatário", "Remessas", "Dias", "Custo atual", "Custo novo", "Economia"])
     for i, x in enumerate(des, start=2):
         d.append([x["Responsável pela entrega"], x["Destinatário"], x["Remessas"], x["Dias"],
-                  f"=C{i}*Resumo!$B$3", f"=Resumo!$B$3+D{i}*Resumo!$B$4-Resumo!$B$4", f"=E{i}-F{i}"])
+                  f"=C{i}*Resumo!$B$3", f"=D{i}*Resumo!$B$3+(C{i}-D{i})*Resumo!$B$4", f"=E{i}-F{i}"])
         for c in "EFG":
             d[f"{c}{i}"].number_format = moeda
     # por entregador
@@ -562,9 +564,9 @@ def app():
         cx = tk.Frame(w, bg="white", bd=1, relief="solid"); cx.pack(fill="x", padx=14, pady=(12, 6))
         tk.Label(cx, text="Valor que você paga por entrega (R$):", font=("Segoe UI", 11, "bold"), bg="white").grid(row=0, column=0, sticky="w", padx=10, pady=6)
         e_val = ttk.Entry(cx, width=12, font=("Segoe UI", 12)); e_val.grid(row=0, column=1, padx=6)
-        tk.Label(cx, text="Valor novo por remessa no mesmo endereço (R$):", font=("Segoe UI", 11, "bold"), bg="white").grid(row=1, column=0, sticky="w", padx=10, pady=6)
+        tk.Label(cx, text="Valor novo por remessa a mais no mesmo dia e endereço (R$):", font=("Segoe UI", 11, "bold"), bg="white").grid(row=1, column=0, sticky="w", padx=10, pady=6)
         e_nov = ttk.Entry(cx, width=12, font=("Segoe UI", 12)); e_nov.grid(row=1, column=1, padx=6)
-        tk.Label(cx, text="Custo atual = valor × remessas\nCusto novo = valor + dias × valor novo − valor novo   (por destinatário: o 1º dia não conta duas vezes)",
+        tk.Label(cx, text="Custo atual = remessas × valor\nCusto novo = dias × valor + (remessas − dias) × valor novo\n(por destinatário: a 1ª remessa de cada dia paga cheio, as outras do mesmo dia pagam o valor novo)",
                  font=("Segoe UI", 9), fg=CINZA, bg="white", justify="left").grid(row=0, column=2, rowspan=2, sticky="w", padx=16)
         lbl_fil = tk.Label(w, font=("Segoe UI", 9), fg=CINZA, bg=FUNDO); lbl_fil.pack(anchor="w", padx=14)
         cards = tk.Frame(w, bg=FUNDO); cards.pack(fill="x", padx=14, pady=6)
