@@ -20,7 +20,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-VERSAO = "1.0"
+VERSAO = "1.1"
 TITULO = "Raio-X das Entregas"
 DOWNLOADS = Path.home() / "Downloads"
 
@@ -147,6 +147,134 @@ def exportar_excel(arv, destino: Path, dia_txt: str):
     return destino
 
 
+def num_br(s) -> float:
+    """'R$ 1,50' / '1.50' / '1.234,56' -> float. Vazio -> 0."""
+    s = str(s or "").replace("R$", "").replace(" ", "").strip()
+    if not s:
+        return 0.0
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    return float(s)
+
+
+def reais(v) -> str:
+    return ("R$ " + f"{v:,.2f}").replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def calcular_custo(arv, valor, novo):
+    """Por destinatário: atual = valor × remessas | novo = valor + dias × novo − novo  (o 1º dia não conta duas vezes).
+    Devolve (linhas_destinatario, linhas_entregador, total)."""
+    des, ent = [], []
+    for e, ds in arv.items():
+        te = {"Responsável pela entrega": e, "Destinatários": 0, "Remessas": 0, "Custo atual": 0.0, "Custo novo": 0.0}
+        for d, ls in ds.items():
+            rem, dias = len(ls), len({x["dia"] for x in ls})
+            atual, nv = valor * rem, valor + dias * novo - novo
+            des.append({"Responsável pela entrega": e, "Destinatário": d, "Remessas": rem, "Dias": dias,
+                        "Custo atual": atual, "Custo novo": nv, "Economia": atual - nv})
+            te["Destinatários"] += 1; te["Remessas"] += rem; te["Custo atual"] += atual; te["Custo novo"] += nv
+        te["Economia"] = te["Custo atual"] - te["Custo novo"]
+        te["Redução"] = te["Economia"] / te["Custo atual"] if te["Custo atual"] else 0.0
+        ent.append(te)
+    ent.sort(key=lambda r: -r["Economia"])
+    des.sort(key=lambda r: (r["Responsável pela entrega"], -r["Economia"]))
+    tot = {k: sum(r[k] for r in ent) for k in ("Destinatários", "Remessas", "Custo atual", "Custo novo")}
+    tot["Entregadores"] = len(ent)
+    tot["Economia"] = tot["Custo atual"] - tot["Custo novo"]
+    tot["Redução"] = tot["Economia"] / tot["Custo atual"] if tot["Custo atual"] else 0.0
+    return des, ent, tot
+
+
+def _larguras(ws, minimo=10, maximo=45):
+    for col in ws.columns:
+        ws.column_dimensions[col[0].column_letter].width = min(maximo, max(minimo, max(len(str(c.value or "")) for c in col[:300]) + 2))
+
+
+def exportar_calculadora(arv, valor, novo, destino: Path, dia_txt: str):
+    """Excel com FÓRMULAS: muda o valor na aba Resumo e tudo recalcula."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    des, ent, tot = calcular_custo(arv, valor, novo)
+    wb = Workbook()
+    neg, verde = Font(bold=True), PatternFill("solid", fgColor="E2F4E2")
+    moeda, pct = 'R$ #,##0.00', '0.0%'
+    r = wb.active; r.title = "Resumo"
+    r["A1"] = f"{TITULO} — calculadora de custo ({dia_txt})"; r["A1"].font = Font(bold=True, size=13)
+    r["A3"] = "Valor pago por entrega (R$)"; r["B3"] = valor
+    r["A4"] = "Valor novo por remessa no mesmo endereço (R$)"; r["B4"] = novo
+    for c in ("B3", "B4"):
+        r[c].number_format = moeda; r[c].fill = PatternFill("solid", fgColor="FFF4CC"); r[c].font = neg
+    r["A5"] = "Regra: custo atual = valor × remessas  |  custo novo = valor + dias × valor novo − valor novo (por destinatário)"
+    r["A5"].font = Font(italic=True, color="666666")
+    nd = len(des) + 1
+    linhas = [("Entregadores", len(ent), None), ("Destinatários", f"=COUNTA('Por destinatário'!B2:B{nd})", None),
+              ("Remessas", f"=SUM('Por destinatário'!C2:C{nd})", None),
+              ("Custo atual", f"=SUM('Por destinatário'!E2:E{nd})", moeda), ("Custo novo", f"=SUM('Por destinatário'!F2:F{nd})", moeda),
+              ("Economia", "=B10-B11", moeda), ("Redução do custo", "=IF(B10=0,0,B12/B10)", pct)]
+    for i, (k, v, f) in enumerate(linhas, start=7):
+        r.cell(i, 1, k).font = neg; c = r.cell(i, 2, v); c.font = neg
+        if f:
+            c.number_format = f
+    r["B12"].fill = verde; r["B13"].fill = verde
+    r.column_dimensions["A"].width = 52; r.column_dimensions["B"].width = 20
+    # por destinatário (fórmulas ligadas ao Resumo)
+    d = wb.create_sheet("Por destinatário")
+    d.append(["Responsável pela entrega", "Destinatário", "Remessas", "Dias", "Custo atual", "Custo novo", "Economia"])
+    for i, x in enumerate(des, start=2):
+        d.append([x["Responsável pela entrega"], x["Destinatário"], x["Remessas"], x["Dias"],
+                  f"=C{i}*Resumo!$B$3", f"=Resumo!$B$3+D{i}*Resumo!$B$4-Resumo!$B$4", f"=E{i}-F{i}"])
+        for c in "EFG":
+            d[f"{c}{i}"].number_format = moeda
+    # por entregador
+    e = wb.create_sheet("Por entregador")
+    e.append(["Responsável pela entrega", "Destinatários", "Remessas", "Custo atual", "Custo novo", "Economia", "Redução"])
+    rng = f"'Por destinatário'!$A$2:$A${nd}"
+    for i, x in enumerate(ent, start=2):
+        e.append([x["Responsável pela entrega"], f"=COUNTIF({rng},A{i})", f"=SUMIF({rng},A{i},'Por destinatário'!$C$2:$C${nd})",
+                  f"=SUMIF({rng},A{i},'Por destinatário'!$E$2:$E${nd})", f"=SUMIF({rng},A{i},'Por destinatário'!$F$2:$F${nd})",
+                  f"=D{i}-E{i}", f"=IF(D{i}=0,0,F{i}/D{i})"])
+        for c in "DEF":
+            e[f"{c}{i}"].number_format = moeda
+        e[f"G{i}"].number_format = pct
+    ne = len(ent) + 1
+    e.append(["TOTAL", f"=SUM(B2:B{ne})", f"=SUM(C2:C{ne})", f"=SUM(D2:D{ne})", f"=SUM(E2:E{ne})", f"=SUM(F2:F{ne})", f"=IF(D{ne+1}=0,0,F{ne+1}/D{ne+1})"])
+    for c in "ABCDEFG":
+        e[f"{c}{ne+1}"].font = neg; e[f"{c}{ne+1}"].fill = verde
+    for c in "DEF":
+        e[f"{c}{ne+1}"].number_format = moeda
+    e[f"G{ne+1}"].number_format = pct
+    for ws in (d, e):
+        ws.freeze_panes = "A2"
+        for c in ws[1]:
+            c.font = neg
+        _larguras(ws)
+        for c in "DEFG":
+            ws.column_dimensions[c].width = max(ws.column_dimensions[c].width, 15)
+    wb.move_sheet("Por entregador", offset=-1)
+    wb.save(destino)
+    return destino
+
+
+def exportar_detalhe(sel, arv, texto: str, destino: Path):
+    """Só o painel Detalhes da linha clicada: o texto + as remessas por trás dele."""
+    import pandas as pd
+    if sel[0] == "ent":
+        ls = [(sel[1], d, x) for d, v in arv[sel[1]].items() for x in v]
+    elif sel[0] == "des":
+        ls = [(sel[1], sel[2], x) for x in arv[sel[1]][sel[2]]]
+    else:
+        x = sel[1]; ls = [(x["entregador"], x["destinatario"], x)]
+    rem = pd.DataFrame([{"Responsável pela entrega": e, "Destinatário": d, "Remessa": x["remessa"], "Dia": fmt_dia(x["dia"]),
+                         "Horário de entrega": x["hora"], **x["extras"]} for e, d, x in sorted(ls, key=lambda t: (t[1], t[2]["hora"]))])
+    with pd.ExcelWriter(destino, engine="openpyxl") as w:
+        pd.DataFrame({"Detalhes": texto.rstrip().split("\n")}).to_excel(w, sheet_name="Detalhes", index=False)
+        rem.to_excel(w, sheet_name="Remessas", index=False)
+        w.book["Detalhes"].column_dimensions["A"].width = 70
+        w.book["Remessas"].freeze_panes = "A2"
+        _larguras(w.book["Remessas"])
+    return destino
+
+
 def fmt_dia(d):
     return d if d == SEM_DIA else f"{d[8:10]}/{d[5:7]}/{d[:4]}"
 
@@ -249,6 +377,14 @@ def app():
 
     linha_botao(1, "Exportar Excel", exportar, "a tabela do jeito que está filtrada")
 
+    def calculadora():
+        if not S["linhas"]:
+            messagebox.showinfo(TITULO, "Abra um arquivo primeiro.")
+            return
+        abrir_calculadora()
+
+    linha_botao(2, "Calculadora de custo", calculadora, "quanto você paga hoje × no modelo novo, por entregador")
+
     # ---------------- filtros
     filt = tk.Frame(raiz, bg=FUNDO)
     filt.pack(fill="x", padx=14, pady=(6, 2))
@@ -289,6 +425,25 @@ def app():
     tk.Label(dir_, text="Detalhes", font=("Segoe UI", 11, "bold"), bg="white").pack(anchor="w", padx=10, pady=(8, 2))
     txt = tk.Text(dir_, wrap="word", font=("Segoe UI", 10), bd=0, padx=10, pady=6, height=10)
     txt.pack(fill="both", expand=True)
+    def exportar_det():
+        sel = S["ids"].get(tv.focus())
+        if not sel:
+            messagebox.showinfo(TITULO, "Clique numa linha (entregador, destinatário ou remessa) primeiro.")
+            return
+        nome = sel[1]["remessa"] if sel[0] == "rem" else (sel[2] if sel[0] == "des" else sel[1])
+        nome = re.sub(r'[\\/:*?"<>|]+', "_", nome)[:50].strip() or "detalhes"
+        destino = filedialog.asksaveasfilename(title="Salvar detalhes", initialdir=str(DOWNLOADS), initialfile=f"Detalhes_{nome}.xlsx",
+                                               defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")])
+        if not destino:
+            return
+        try:
+            exportar_detalhe(sel, S["arv"], txt.get("1.0", "end"), Path(destino))
+            lbl_info.configure(text="Detalhes salvos: " + Path(destino).name)
+            if sys.platform.startswith("win"):
+                os.startfile(destino)
+        except Exception as e:
+            messagebox.showerror(TITULO, str(e))
+    ttk.Button(dir_, text="Exportar estes detalhes (Excel)", command=exportar_det).pack(side="bottom", fill="x", padx=10, pady=(0, 8))
     tk.Label(dir_, text="Clique numa linha para ver aqui.\nDuplo clique numa remessa copia o número.", font=("Segoe UI", 9), fg=CINZA, bg="white",
              justify="left").pack(anchor="w", padx=10, pady=8)
     corpo.add(esq, stretch="always"); corpo.add(dir_, width=330)
@@ -367,7 +522,7 @@ def app():
         tipo = S["ids"].get(tv.focus())
         if tipo and tipo[0] == "rem":
             raiz.clipboard_clear(); raiz.clipboard_append(tipo[1]["remessa"])
-            lbl_info.configure(text=f"Remessa {tipo[1]["remessa"]} copiada")
+            lbl_info.configure(text="Remessa " + tipo[1]["remessa"] + " copiada")
     tv.bind("<Double-1>", copiar)
 
     def atualizar(_ev=None):
@@ -381,6 +536,8 @@ def app():
             minimo = 1
         S["arv"] = montar(S["linhas"], dia, minimo, ent_busca.get())
         preencher()
+        if S.get("calc") and S["calc"].winfo_exists():
+            S["calc_recalc"]()
 
     cb_dia.bind("<<ComboboxSelected>>", atualizar)
     sp_min.configure(command=atualizar)
@@ -396,6 +553,101 @@ def app():
         i = vals.index(cb_dia.get()) if cb_dia.get() in vals else 0
         cb_dia.set(vals[(i + passo) % len(vals)]); atualizar()
     bt_ant.configure(command=lambda: anda(-1)); bt_prox.configure(command=lambda: anda(1))
+
+    def abrir_calculadora():
+        if S.get("calc") and S["calc"].winfo_exists():
+            S["calc"].lift(); S["calc_recalc"](); return
+        w = tk.Toplevel(raiz); S["calc"] = w
+        w.title(f"{TITULO} — calculadora de custo"); w.geometry("980x620"); w.configure(bg=FUNDO)
+        cx = tk.Frame(w, bg="white", bd=1, relief="solid"); cx.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(cx, text="Valor que você paga por entrega (R$):", font=("Segoe UI", 11, "bold"), bg="white").grid(row=0, column=0, sticky="w", padx=10, pady=6)
+        e_val = ttk.Entry(cx, width=12, font=("Segoe UI", 12)); e_val.grid(row=0, column=1, padx=6)
+        tk.Label(cx, text="Valor novo por remessa no mesmo endereço (R$):", font=("Segoe UI", 11, "bold"), bg="white").grid(row=1, column=0, sticky="w", padx=10, pady=6)
+        e_nov = ttk.Entry(cx, width=12, font=("Segoe UI", 12)); e_nov.grid(row=1, column=1, padx=6)
+        tk.Label(cx, text="Custo atual = valor × remessas\nCusto novo = valor + dias × valor novo − valor novo   (por destinatário: o 1º dia não conta duas vezes)",
+                 font=("Segoe UI", 9), fg=CINZA, bg="white", justify="left").grid(row=0, column=2, rowspan=2, sticky="w", padx=16)
+        lbl_fil = tk.Label(w, font=("Segoe UI", 9), fg=CINZA, bg=FUNDO); lbl_fil.pack(anchor="w", padx=14)
+        cards = tk.Frame(w, bg=FUNDO); cards.pack(fill="x", padx=14, pady=6)
+        cv = {}
+        for i, (k, cor) in enumerate([("Custo atual", "#333"), ("Custo novo", "#333"), ("Economia", "#1E6B1E"), ("Redução", "#1E6B1E")]):
+            f = tk.Frame(cards, bg="white", bd=1, relief="solid"); f.grid(row=0, column=i, padx=(0, 8), sticky="we"); cards.columnconfigure(i, weight=1)
+            tk.Label(f, text=k, font=("Segoe UI", 9), fg=CINZA, bg="white").pack(anchor="w", padx=10, pady=(6, 0))
+            cv[k] = tk.Label(f, text="–", font=("Segoe UI", 16, "bold"), fg=cor, bg="white"); cv[k].pack(anchor="w", padx=10, pady=(0, 6))
+        fr = tk.Frame(w, bg=FUNDO); fr.pack(fill="both", expand=True, padx=14, pady=4)
+        cols = ("des", "rem", "atual", "novo", "eco", "red")
+        t2 = ttk.Treeview(fr, columns=cols, selectmode="browse")
+        for c, (tx, wd) in zip(("#0",) + cols, [("Responsável pela entrega  ›  Destinatário", 330), ("Destinatários", 90), ("Remessas", 80),
+                                                 ("Custo atual", 110), ("Custo novo", 110), ("Economia", 110), ("Redução", 80)]):
+            t2.heading(c, text=tx); t2.column(c, width=wd, anchor="w" if c == "#0" else "e")
+        t2.tag_configure("ent", font=("Segoe UI", 10, "bold"), background="#EEF6EE")
+        t2.tag_configure("tot", font=("Segoe UI", 10, "bold"), background="#D6EED6")
+        s2 = ttk.Scrollbar(fr, orient="vertical", command=t2.yview); t2.configure(yscrollcommand=s2.set)
+        t2.pack(side="left", fill="both", expand=True); s2.pack(side="right", fill="y")
+        C = {"arv": {}, "des": [], "ids": {}}
+
+        def valores():
+            try:
+                return num_br(e_val.get()), num_br(e_nov.get())
+            except ValueError:
+                return None
+
+        def recalc(_ev=None):
+            d = cb_dia.get()
+            C["arv"] = montar(S["linhas"], None if d == "Todos os dias" else S["mapa_dia"][d], 1, "")   # todos os destinatários (sem mínimo/busca)
+            C["dia_txt"] = d
+            lbl_fil.configure(text=f"Período: {d}  (usa o filtro de dia da tela principal; ignora o mínimo de remessas e a busca)")
+            v = valores()
+            t2.delete(*t2.get_children()); C["ids"].clear()
+            if v is None:
+                for k in cv: cv[k].configure(text="valor inválido")
+                return
+            des, ent, tot = calcular_custo(C["arv"], *v)
+            C["des"] = des
+            cv["Custo atual"].configure(text=reais(tot["Custo atual"])); cv["Custo novo"].configure(text=reais(tot["Custo novo"]))
+            cv["Economia"].configure(text=reais(tot["Economia"]), fg="#1E6B1E" if tot["Economia"] >= 0 else "#B42318")
+            cv["Redução"].configure(text=f"{tot['Redução']:.1%}".replace(".", ","), fg="#1E6B1E" if tot["Redução"] >= 0 else "#B42318")
+            t2.insert("", "end", text=f"  TOTAL ({tot['Entregadores']} entregadores)", tags=("tot",),
+                      values=(tot["Destinatários"], tot["Remessas"], reais(tot["Custo atual"]), reais(tot["Custo novo"]), reais(tot["Economia"]),
+                              f"{tot['Redução']:.1%}".replace(".", ",")))
+            for r in ent:
+                iid = t2.insert("", "end", text="  " + r["Responsável pela entrega"], tags=("ent",),
+                                values=(r["Destinatários"], r["Remessas"], reais(r["Custo atual"]), reais(r["Custo novo"]), reais(r["Economia"]),
+                                        f"{r['Redução']:.1%}".replace(".", ",")))
+                C["ids"][iid] = r["Responsável pela entrega"]; t2.insert(iid, "end", text="carregando...")
+
+        def abre(_ev=None):
+            iid = t2.focus(); e = C["ids"].get(iid)
+            fil = t2.get_children(iid)
+            if e and len(fil) == 1 and t2.item(fil[0], "text") == "carregando...":
+                t2.delete(fil[0])
+                for x in (x for x in C["des"] if x["Responsável pela entrega"] == e):
+                    t2.insert(iid, "end", text=f"      {x['Destinatário']}  ({x['Dias']} dia(s))", values=("", x["Remessas"], reais(x["Custo atual"]),
+                                                                                    reais(x["Custo novo"]), reais(x["Economia"]), ""))
+        t2.bind("<<TreeviewOpen>>", abre)
+
+        def exportar_c():
+            v = valores()
+            if v is None:
+                messagebox.showerror(TITULO, "Valor inválido. Use, por exemplo, 3,50", parent=w); return
+            destino = filedialog.asksaveasfilename(parent=w, title="Salvar calculadora", initialdir=str(DOWNLOADS),
+                                                   initialfile=f"Calculadora_custo_{datetime.now():%Y%m%d_%H%M}.xlsx", defaultextension=".xlsx",
+                                                   filetypes=[("Excel", "*.xlsx")])
+            if not destino:
+                return
+            try:
+                exportar_calculadora(C["arv"], *v, Path(destino), C.get("dia_txt", ""))
+                if sys.platform.startswith("win"):
+                    os.startfile(destino)
+            except Exception as e:
+                messagebox.showerror(TITULO, str(e), parent=w)
+        ttk.Button(cx, text="Calcular", command=recalc, style="Grande.TButton").grid(row=0, column=3, rowspan=2, padx=8)
+        ttk.Button(cx, text="Exportar Excel", command=exportar_c, style="Grande.TButton").grid(row=0, column=4, rowspan=2, padx=(0, 10))
+        for en in (e_val, e_nov):
+            en.bind("<Return>", recalc)
+            en.bind("<KeyRelease>", lambda _e: (C.get("esp") and w.after_cancel(C["esp"]), C.__setitem__("esp", w.after(500, recalc))))
+        e_val.insert(0, "0,00"); e_nov.insert(0, "0,00"); e_val.focus_set(); e_val.select_range(0, "end")
+        S["calc_recalc"] = recalc
+        recalc()
 
     def carregado(linhas, extras, info):
         S["linhas"], S["extras"], S["info"] = linhas, extras, info
