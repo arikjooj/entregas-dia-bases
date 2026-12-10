@@ -1,0 +1,36 @@
+# Gera o RaioX_Entregas.exe num Windows do próprio GitHub sempre que o raiox_entregas.py muda
+# (ou quando você clica em "Run workflow" na aba Actions). O .exe sai em Releases.
+name: Gerar o .exe
+
+on:
+  push:
+    branches: [main]
+    paths: ["raiox_entregas.py", ".github/workflows/build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar dependências
+        run: pip install pyinstaller pandas openpyxl python-calamine
+      - name: Montar o .exe
+        run: pyinstaller --onefile --windowed --name RaioX_Entregas raiox_entregas.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RaioX_Entregas
+          path: dist/RaioX_Entregas.exe
+      - name: Publicar em Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: Raio-X das Entregas v1.${{ github.run_number }}
+          body: Baixe o RaioX_Entregas.exe abaixo e dê duplo clique. Os dados ficam no seu computador.
+          files: dist/RaioX_Entregas.exe
