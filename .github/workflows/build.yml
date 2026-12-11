@@ -1,5 +1,6 @@
 # Gera o RaioX_Entregas.exe num Windows do próprio GitHub sempre que o raiox_entregas.py muda
 # (ou quando você clica em "Run workflow" na aba Actions). O .exe sai em Releases.
+# v1.3: sem pandas/numpy (só Python + openpyxl) -> .exe bem menor, abre mais rápido e sem DLL de terceiros sem assinatura.
 name: Gerar o .exe
 
 on:
@@ -19,10 +20,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Instalar dependências
-        run: pip install pyinstaller pandas openpyxl python-calamine
-      - name: Montar o .exe
-        run: pyinstaller --onefile --windowed --name RaioX_Entregas raiox_entregas.py
+      - name: Instalar dependências (só o necessário)
+        run: pip install pyinstaller openpyxl
+      - name: Montar o .exe (sem UPX: compactar as DLLs quebra a assinatura delas)
+        run: >
+          pyinstaller --onefile --windowed --noupx --name RaioX_Entregas
+          --exclude-module numpy --exclude-module pandas --exclude-module PIL
+          --exclude-module unittest --exclude-module pydoc --exclude-module doctest
+          raiox_entregas.py
+      - name: Conferir assinatura das DLLs que vão dentro do .exe
+        shell: pwsh
+        run: |
+          $pastas = @("$env:pythonLocation", "$env:pythonLocation\DLLs")
+          $sem = Get-ChildItem $pastas -Include *.dll,*.pyd -File -ErrorAction SilentlyContinue |
+                 Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' }
+          if ($sem) { Write-Host "DLLs SEM assinatura válida:"; $sem | ForEach-Object { Write-Host "  $($_.Name)" } }
+          else { Write-Host "Todas as DLLs do Python estão assinadas." }
+          Write-Host ("Tamanho do .exe: {0:N1} MB" -f ((Get-Item dist\RaioX_Entregas.exe).Length / 1MB))
       - uses: actions/upload-artifact@v4
         with:
           name: RaioX_Entregas
