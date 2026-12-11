@@ -6,7 +6,7 @@ Lê a exportação "carta de porte de entrega" do JMS (.xlsx ou .csv) e monta a 
   Responsável pela entrega  →  Destinatário  →  remessas (clique para abrir)
 O dia vem do "Horário de entrega". Tudo roda no seu computador: o arquivo não vai para lugar nenhum.
 
-Rodar sem .exe:  py raiox_entregas.py         (precisa de pandas + openpyxl; python-calamine deixa mais rápido)
+Rodar sem .exe:  py raiox_entregas.py         (só precisa do openpyxl: py -m pip install openpyxl)
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-VERSAO = "1.2"
+VERSAO = "1.3"
 TITULO = "Raio-X das Entregas"
 DOWNLOADS = Path.home() / "Downloads"
 
@@ -40,63 +40,330 @@ def espremer(t) -> str:
     return re.sub(r"[^a-z0-9]", "", "".join(c for c in t if not unicodedata.combining(c)).lower())
 
 
-# ============================================================ DADOS (sem interface)
-def ler_arquivo(caminho: Path, avisa=lambda p, t: None):
-    """Lê o arquivo e devolve (linhas, colunas_extras, info). linha = dict com entregador, destinatario, remessa, dia, hora, extras."""
-    import pandas as pd
-    avisa(5, "abrindo o arquivo...")
-    if caminho.suffix.lower() in (".csv", ".txt"):
-        df = None
-        for enc in ("utf-8-sig", "latin-1"):
-            try:
-                df = pd.read_csv(caminho, dtype=str, sep=None, engine="python", encoding=enc)
-                break
-            except UnicodeDecodeError:
-                continue
-        abas = [df]
+# ============================================================ LEITURA (só biblioteca padrão: sem pandas/numpy = sem DLL estranha)
+NS_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+FORMATOS_DATA = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y",
+                 "%Y/%m/%d %H:%M:%S", "%Y/%m/%d", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y")
+
+
+def _col_idx(ref: str) -> int:
+    n = 0
+    for ch in ref:
+        if "A" <= ch <= "Z":
+            n = n * 26 + ord(ch) - 64
+        else:
+            break
+    return n - 1
+
+
+def _xml_expat(arquivo_zip, nome, inicio, fim, texto):
+    import xml.parsers.expat
+    px = xml.parsers.expat.ParserCreate()
+    px.buffer_text = True
+    px.StartElementHandler, px.EndElementHandler, px.CharacterDataHandler = inicio, fim, texto
+    with arquivo_zip.open(nome) as f:
+        px.ParseFile(f)
+
+
+def _strings(z) -> list:
+    """sharedStrings.xml -> lista (cada <si> pode ter vários <t>)."""
+    if "xl/sharedStrings.xml" not in z.namelist():
+        return []
+    out, buf, dentro_t = [], [], [False]
+
+    def ini(tag, at):
+        if tag.endswith("si"):
+            buf.clear()
+        elif tag.endswith("t") and not tag.endswith("rPh"):
+            dentro_t[0] = True
+
+    def fim(tag):
+        if tag.endswith("si"):
+            out.append("".join(buf))
+        elif tag.endswith("t"):
+            dentro_t[0] = False
+
+    def txt(s):
+        if dentro_t[0]:
+            buf.append(s)
+    _xml_expat(z, "xl/sharedStrings.xml", ini, fim, txt)
+    return out
+
+
+def _abas_xlsx(z) -> list:
+    """Caminhos das abas na ordem do arquivo."""
+    import xml.etree.ElementTree as ET
+    try:
+        rels = {r.get("Id"): r.get("Target") for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
+        abas = []
+        for s in ET.fromstring(z.read("xl/workbook.xml")).iter():
+            if s.tag.endswith("}sheet"):
+                alvo = rels.get(s.get(NS_REL), "")
+                alvo = alvo.lstrip("/") if alvo.startswith("/") else "xl/" + alvo
+                abas.append(alvo.replace("xl/xl/", "xl/"))
+        if abas:
+            return abas
+    except Exception:
+        pass
+    return sorted(n for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+
+
+_RE_CEL = re.compile(r'<c r="([A-Z]+)(\d+)"([^>]*?)(?:/>|>(.*?)</c>)', re.S)
+_RE_VAL = re.compile(r"<v>(.*?)</v>|<t[^>]*>(.*?)</t>", re.S)
+_RE_TIPO = re.compile(r't="(\w+)"')
+
+
+def _letra(i: int) -> str:
+    s = ""
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+_RE_T = re.compile(r"<t[^>]*>(.*?)</t>", re.S)
+
+
+def _valor(attrs, inner, ss):
+    if not inner:
+        return ""
+    if inner.startswith("<v>") and inner.endswith("</v>"):     # caminho comum: número ou índice de texto
+        v = inner[3:-4]
     else:
+        m = _RE_VAL.search(inner)
+        if not m:
+            return ""
+        v = m.group(1) if m.group(1) is not None else "".join(_RE_T.findall(inner))
+    if 't="s"' in attrs:
+        return ss[int(v)] if v else ""
+    if "&" in v:
+        import html
+        v = html.unescape(v)
+    return v
+
+
+def _aba_rapida(z, aba, ss, colunas_uteis):
+    """Leitura rápida por expressão regular: acha o cabeçalho e depois só pega as células das colunas úteis.
+    Devolve None se o arquivo não tiver o formato esperado (aí cai no leitor completo)."""
+    with z.open(aba) as f:
+        bruto = f.read().decode("utf-8")
+    linhas, quer, pat = {}, None, _RE_CEL
+    for m in _RE_CEL.finditer(bruto):          # 1) cabeçalho: lê tudo até achar
+        col, lin = _col_idx(m.group(1)), int(m.group(2))
+        if lin > 11:
+            break
+        linhas.setdefault(lin, {})[col] = _valor(m.group(3), m.group(4), ss)
+    if not linhas:
+        return None
+    ordem = sorted(linhas)
+    for k in range(len(ordem)):
+        quer = colunas_uteis([[linhas[ordem[j]].get(i, "") for i in range(max(linhas[ordem[j]]) + 1)] for j in range(k + 1)])
+        if quer:
+            break
+    if not quer:
+        return None
+    pat = re.compile(r'<c r="(' + "|".join(_letra(i) for i in sorted(quer)) + r')(\d+)"([^>]*?)(?:/>|>(.*?)</c>)', re.S)
+    linhas = {}
+    for m in pat.finditer(bruto):               # 2) o resto: só as colunas úteis (o regex pula o resto em C)
+        linhas.setdefault(int(m.group(2)), {})[_col_idx(m.group(1))] = _valor(m.group(3), m.group(4), ss)
+    del bruto
+    n = max(quer) + 1
+    out = []
+    for lin in sorted(linhas):
+        d = linhas[lin]
+        out.append([d.get(i, "") for i in range(n)])
+    return out
+
+
+def _linhas_xlsx(caminho: Path, avisa, colunas_uteis=lambda linhas: None):
+    """Gera cada aba como lista de linhas (listas de texto). Tenta a leitura rápida; se o formato for
+    diferente do esperado, lê célula por célula (expat)."""
+    import zipfile
+    with zipfile.ZipFile(caminho) as z:
+        ss = _strings(z)
+        abas = _abas_xlsx(z)
+        for k, aba in enumerate(abas):
+            avisa(10 + int(40 * k / max(1, len(abas))), f"lendo a aba {k + 1} de {len(abas)}...")
+            r = None
+            try:
+                r = _aba_rapida(z, aba, ss, colunas_uteis)
+            except Exception:
+                r = None
+            yield r if r is not None else _aba_completa(z, aba, ss, colunas_uteis)
+
+
+def _aba_completa(z, aba, ss, colunas_uteis):
+    """Leitor célula por célula (expat). Mais lento, mas aceita qualquer .xlsx."""
+    if True:
+        if True:
+            linhas, linha, cel = [], {}, {"tipo": None, "col": 0, "buf": [], "le": False, "quer": True, "ult": -1}
+            quer = [None]
+
+            def ini(tag, at):
+                t = tag.rsplit("}", 1)[-1]
+                if t == "c":
+                    r = at.get("r")
+                    c = _col_idx(r) if r else cel["ult"] + 1
+                    cel["col"] = cel["ult"] = c
+                    cel["quer"] = quer[0] is None or c in quer[0]
+                    cel["tipo"] = at.get("t")
+                    cel["buf"] = []
+                elif t in ("v", "t"):
+                    cel["le"] = cel["quer"]
+                elif t == "row":
+                    linha.clear()
+                    cel["ult"] = -1
+
+            def fim(tag):
+                t = tag.rsplit("}", 1)[-1]
+                if t in ("v", "t"):
+                    cel["le"] = False
+                elif t == "c":
+                    if not cel["quer"]:
+                        return
+                    v = "".join(cel["buf"])
+                    if cel["tipo"] == "s" and v:
+                        v = ss[int(v)]
+                    linha[cel["col"]] = v
+                elif t == "row":
+                    if linha:
+                        lin = [""] * (max(linha) + 1)
+                        for i, v in linha.items():
+                            lin[i] = v
+                        linhas.append(lin)
+                        if quer[0] is None and len(linhas) <= 10:
+                            quer[0] = colunas_uteis(linhas)
+
+            def txt(s):
+                if cel["le"]:
+                    cel["buf"].append(s)
+            _xml_expat(z, aba, ini, fim, txt)
+            return linhas
+
+
+def _linhas_csv(caminho: Path):
+    import csv
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
-            abas = list(pd.read_excel(caminho, dtype=str, sheet_name=None, engine="calamine").values())
-        except Exception:
-            abas = list(pd.read_excel(caminho, dtype=str, sheet_name=None).values())
-    avisa(45, "procurando as colunas...")
-    abas = [a for a in abas if a is not None and len(a)]
-    if not abas:
-        raise ValueError("A planilha está vazia.")
-    df = pd.concat(abas, ignore_index=True)
+            txt = caminho.read_text(encoding=enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    try:
+        dialeto = csv.Sniffer().sniff(txt[:20000], delimiters=";,\t|")
+    except csv.Error:
+        dialeto = csv.excel
+    yield list(csv.reader(txt.splitlines(), dialeto))
+
+
+def _data(v: str):
+    """Texto ou número de série do Excel -> datetime (ou None)."""
+    v = (v or "").strip()
+    if not v:
+        return None
+    try:
+        f = float(v)
+        if 20000 < f < 80000:                    # número de série do Excel (dias desde 30/12/1899)
+            from datetime import timedelta
+            return datetime(1899, 12, 30) + timedelta(days=f)
+    except ValueError:
+        pass
+    v = v.replace("T", " ")[:19]
+    for fmt in FORMATOS_DATA:
+        try:
+            return datetime.strptime(v, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _achar_colunas(cab):
     esp = {}
-    for c in df.columns:
-        esp.setdefault(espremer(c), c)
+    for i, c in enumerate(cab):
+        esp.setdefault(espremer(c), i)
     achou = {}
     for k, nomes in COLUNAS.items():
         achou[k] = next((esp[n] for n in nomes if n in esp), None)
         if achou[k] is None:   # começa com
-            achou[k] = next((c for e, c in esp.items() if any(e.startswith(n) for n in nomes)), None)
-    faltam = [k for k in ("entregador", "destinatario", "remessa") if achou[k] is None]
-    if faltam:
-        raise ValueError("Não achei a(s) coluna(s): " + ", ".join(faltam) + ".\n\nColunas do arquivo:\n" + ", ".join(map(str, df.columns))[:1500])
-    extras = [esp[e] for e in EXTRAS if e in esp]
-    avisa(60, "separando por dia...")
-    hr = pd.to_datetime(df[achou["horario"]], errors="coerce", dayfirst=False) if achou["horario"] else pd.Series([pd.NaT] * len(df))
-    if achou["horario"] and hr.isna().mean() > 0.5:          # talvez venha dd/mm/aaaa
-        hr2 = pd.to_datetime(df[achou["horario"]], errors="coerce", dayfirst=True)
-        if hr2.notna().sum() > hr.notna().sum():
-            hr = hr2
-    limpa = lambda s: s.fillna("").astype(str).str.strip()
-    ent, des, rem = limpa(df[achou["entregador"]]), limpa(df[achou["destinatario"]]), limpa(df[achou["remessa"]])
-    dia = hr.dt.strftime("%Y-%m-%d").fillna(SEM_DIA)
-    hora = hr.dt.strftime("%d/%m/%Y %H:%M").fillna("")
-    ext = {c: limpa(df[c]) for c in extras}
-    avisa(80, "organizando...")
-    linhas = []
-    for i in range(len(df)):
-        if not rem.iat[i]:
+            achou[k] = next((i for e, i in esp.items() if any(e.startswith(n) for n in nomes)), None)
+    extras = [(cab[esp[e]], esp[e]) for e in EXTRAS if e in esp]
+    return achou, extras
+
+
+def ler_arquivo(caminho: Path, avisa=lambda p, t: None):
+    """Lê o arquivo e devolve (linhas, colunas_extras, info). linha = dict com entregador, destinatario, remessa, dia, hora, extras."""
+    avisa(5, "abrindo o arquivo...")
+    def uteis(linhas):          # assim que aparece o cabeçalho, o leitor passa a ignorar as outras ~40 colunas
+        ach, ext = _achar_colunas(linhas[-1])
+        if all(ach[k] is not None for k in ("entregador", "destinatario", "remessa")):
+            return {i for i in ach.values() if i is not None} | {i for _, i in ext}
+        return None
+    fonte = _linhas_csv(caminho) if caminho.suffix.lower() in (".csv", ".txt") else _linhas_xlsx(caminho, avisa, uteis)
+    linhas, nomes_extras, achou_nomes, cab_visto = [], [], None, None
+    for tabela in fonte:
+        # cabeçalho = 1ª linha (das 10 primeiras) que tem entregador, destinatário e remessa
+        ini = None
+        for j, lin in enumerate(tabela[:10]):
+            ach, ext = _achar_colunas(lin)
+            if all(ach[k] is not None for k in ("entregador", "destinatario", "remessa")):
+                ini = j
+                break
+        if ini is None:
+            cab_visto = cab_visto or (tabela[0] if tabela else [])
             continue
-        linhas.append({"entregador": ent.iat[i] or "(sem entregador)", "destinatario": des.iat[i] or "(sem nome)",
-                       "remessa": rem.iat[i], "dia": dia.iat[i], "hora": hora.iat[i], "extras": {c: ext[c].iat[i] for c in extras}})
-    info = {"arquivo": caminho.name, "linhas": len(linhas), "colunas": achou, "extras": extras}
+        cab = tabela[ini]
+        achou_nomes = {k: (cab[i] if i is not None else None) for k, i in ach.items()}
+        for n, _ in ext:
+            if n not in nomes_extras:
+                nomes_extras.append(n)
+        ie, id_, ir, ih = ach["entregador"], ach["destinatario"], ach["remessa"], ach["horario"]
+        pega = lambda lin, i: lin[i].strip() if i is not None and i < len(lin) else ""
+        for lin in tabela[ini + 1:]:
+            rem = pega(lin, ir)
+            if not rem:
+                continue
+            dt = _data(pega(lin, ih))
+            linhas.append({"entregador": pega(lin, ie) or "(sem entregador)", "destinatario": pega(lin, id_) or "(sem nome)",
+                           "remessa": rem, "dia": dt.strftime("%Y-%m-%d") if dt else SEM_DIA,
+                           "hora": dt.strftime("%d/%m/%Y %H:%M") if dt else "",
+                           "extras": {n: pega(lin, i) for n, i in ext}})
+    if achou_nomes is None:
+        raise ValueError("Não achei as colunas de entregador, destinatário e remessa.\n\nColunas do arquivo:\n"
+                         + ", ".join(map(str, cab_visto or []))[:1500])
+    if not linhas:
+        raise ValueError("A planilha está vazia.")
     avisa(100, "pronto")
-    return linhas, extras, info
+    return linhas, nomes_extras, {"arquivo": caminho.name, "linhas": len(linhas), "colunas": achou_nomes, "extras": nomes_extras}
+
+
+# ============================================================ GRAVAÇÃO (openpyxl: Python puro, sem DLL)
+def gravar_abas(destino: Path, abas, titulo_primeira=None):
+    """abas = [(nome, cabecalho, linhas)]. Grava um .xlsx simples com cabeçalho em negrito, filtro e colunas ajustadas."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook(); wb.remove(wb.active)
+    for k, (nome, cab, linhas) in enumerate(abas):
+        ws = wb.create_sheet(nome[:31])
+        if titulo_primeira and k == 0:
+            ws.append([titulo_primeira]); ws["A1"].font = Font(bold=True, size=12)
+        ws.append(cab)
+        lin_cab = ws.max_row
+        for c in ws[lin_cab]:
+            c.font = Font(bold=True)
+        for l in linhas:
+            ws.append(l)
+        ws.freeze_panes = ws.cell(lin_cab + 1, 1)
+        larg = [len(str(c)) for c in cab]
+        for l in linhas[:300]:
+            for i, v in enumerate(l):
+                if i < len(larg):
+                    larg[i] = max(larg[i], len(str(v if v is not None else "")))
+        from openpyxl.utils import get_column_letter
+        for i, w in enumerate(larg, 1):
+            ws.column_dimensions[get_column_letter(i)].width = min(48, max(10, w + 2))
+    wb.save(destino)
+    return destino
 
 
 def montar(linhas, dia=None, minimo=1, busca=""):
@@ -124,27 +391,18 @@ def dias_de(linhas):
     return sorted({l["dia"] for l in linhas}, key=lambda d: (d == SEM_DIA, d))
 
 
-def exportar_excel(arv, destino: Path, dia_txt: str):
-    import pandas as pd
+def exportar_excel(arv, destino: Path, dia_txt: str, extras=()):
     piv, det = [], []
     for e, ds in sorted(arv.items(), key=lambda kv: -sum(len(v) for v in kv[1].values())):
         for d, ls in sorted(ds.items(), key=lambda kv: -len(kv[1])):
             dias = sorted({x["dia"] for x in ls})
-            piv.append({"Responsável pela entrega": e, "Destinatário": d, "Remessas": len(ls), "Dias diferentes": len(dias),
-                        "Dias": ", ".join(fmt_dia(x) for x in dias)})
+            piv.append([e, d, len(ls), len(dias), ", ".join(fmt_dia(x) for x in dias)])
             for x in ls:
-                det.append({"Responsável pela entrega": e, "Destinatário": d, "Remessa": x["remessa"], "Dia": fmt_dia(x["dia"]),
-                            "Horário de entrega": x["hora"], **x["extras"]})
-    with pd.ExcelWriter(destino, engine="openpyxl") as w:
-        pd.DataFrame(piv).to_excel(w, sheet_name="Tabela dinâmica", index=False)
-        pd.DataFrame(det).to_excel(w, sheet_name="Remessas", index=False)
-        for ws in w.book.worksheets:
-            ws.freeze_panes = "A2"
-            for col in ws.columns:
-                ws.column_dimensions[col[0].column_letter].width = min(45, max(12, max(len(str(c.value or "")) for c in col[:200]) + 2))
-        w.book["Tabela dinâmica"].insert_rows(1)
-        w.book["Tabela dinâmica"]["A1"] = f"{TITULO} — {dia_txt}"
-    return destino
+                det.append([e, d, x["remessa"], fmt_dia(x["dia"]), x["hora"]] + [x["extras"].get(c, "") for c in extras])
+    return gravar_abas(destino, [
+        ("Tabela dinâmica", ["Responsável pela entrega", "Destinatário", "Remessas", "Dias diferentes", "Dias"], piv),
+        ("Remessas", ["Responsável pela entrega", "Destinatário", "Remessa", "Dia", "Horário de entrega", *extras], det)],
+        titulo_primeira=f"{TITULO} — {dia_txt}")
 
 
 def num_br(s) -> float:
@@ -257,24 +515,18 @@ def exportar_calculadora(arv, valor, novo, destino: Path, dia_txt: str):
     return destino
 
 
-def exportar_detalhe(sel, arv, texto: str, destino: Path):
+def exportar_detalhe(sel, arv, texto: str, destino: Path, extras=()):
     """Só o painel Detalhes da linha clicada: o texto + as remessas por trás dele."""
-    import pandas as pd
     if sel[0] == "ent":
         ls = [(sel[1], d, x) for d, v in arv[sel[1]].items() for x in v]
     elif sel[0] == "des":
         ls = [(sel[1], sel[2], x) for x in arv[sel[1]][sel[2]]]
     else:
         x = sel[1]; ls = [(x["entregador"], x["destinatario"], x)]
-    rem = pd.DataFrame([{"Responsável pela entrega": e, "Destinatário": d, "Remessa": x["remessa"], "Dia": fmt_dia(x["dia"]),
-                         "Horário de entrega": x["hora"], **x["extras"]} for e, d, x in sorted(ls, key=lambda t: (t[1], t[2]["hora"]))])
-    with pd.ExcelWriter(destino, engine="openpyxl") as w:
-        pd.DataFrame({"Detalhes": texto.rstrip().split("\n")}).to_excel(w, sheet_name="Detalhes", index=False)
-        rem.to_excel(w, sheet_name="Remessas", index=False)
-        w.book["Detalhes"].column_dimensions["A"].width = 70
-        w.book["Remessas"].freeze_panes = "A2"
-        _larguras(w.book["Remessas"])
-    return destino
+    rem = [[e, d, x["remessa"], fmt_dia(x["dia"]), x["hora"]] + [x["extras"].get(c, "") for c in extras]
+           for e, d, x in sorted(ls, key=lambda t: (t[1], t[2]["hora"]))]
+    return gravar_abas(destino, [("Detalhes", ["Detalhes"], [[l] for l in texto.rstrip().split("\n")]),
+                                 ("Remessas", ["Responsável pela entrega", "Destinatário", "Remessa", "Dia", "Horário de entrega", *extras], rem)])
 
 
 def fmt_dia(d):
@@ -368,7 +620,7 @@ def app():
 
         def trabalho():
             try:
-                exportar_excel(S["arv"], Path(destino), dia_txt)
+                exportar_excel(S["arv"], Path(destino), dia_txt, S["extras"])
                 raiz.after(0, lambda: (p.configure(value=100), l.configure(text="salvo: " + Path(destino).name)))
                 if sys.platform.startswith("win"):
                     os.startfile(destino)
@@ -439,7 +691,7 @@ def app():
         if not destino:
             return
         try:
-            exportar_detalhe(sel, S["arv"], txt.get("1.0", "end"), Path(destino))
+            exportar_detalhe(sel, S["arv"], txt.get("1.0", "end"), Path(destino), S["extras"])
             lbl_info.configure(text="Detalhes salvos: " + Path(destino).name)
             if sys.platform.startswith("win"):
                 os.startfile(destino)
