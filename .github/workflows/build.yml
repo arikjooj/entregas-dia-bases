@@ -22,17 +22,15 @@ jobs:
           python-version: "3.12"
       - name: Instalar dependências (só o necessário)
         run: pip install pyinstaller openpyxl
-      - name: Montar o .exe (sem UPX: compactar as DLLs quebra a assinatura delas)
-        run: >
-          pyinstaller --onefile --windowed --noupx --name RaioX_Entregas
-          --exclude-module numpy --exclude-module pandas --exclude-module PIL
-          --exclude-module unittest --exclude-module pydoc --exclude-module doctest
-          raiox_entregas.py
-      - name: Conferir assinatura das DLLs que vão dentro do .exe
+      - name: Montar o .exe (sem UPX, que quebra a assinatura das DLLs)
+        run: pyinstaller --onefile --windowed --noupx --name RaioX_Entregas raiox_entregas.py
+      - name: Conferir assinatura das DLLs (só informativo, nunca derruba o build)
+        continue-on-error: true
         shell: pwsh
         run: |
-          $pastas = @("$env:pythonLocation", "$env:pythonLocation\DLLs")
-          $sem = Get-ChildItem $pastas -Include *.dll,*.pyd -File -ErrorAction SilentlyContinue |
+          $ErrorActionPreference = 'Continue'
+          $sem = Get-ChildItem "$env:pythonLocation\*.dll", "$env:pythonLocation\DLLs\*" -File -ErrorAction SilentlyContinue |
+                 Where-Object { $_.Extension -in '.dll', '.pyd' } |
                  Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' }
           if ($sem) { Write-Host "DLLs SEM assinatura válida:"; $sem | ForEach-Object { Write-Host "  $($_.Name)" } }
           else { Write-Host "Todas as DLLs do Python estão assinadas." }
